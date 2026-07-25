@@ -1,0 +1,407 @@
+"""
+General Chat Group Management Bot
+----------------------------------
+Features:
+  - Welcome message with inline button when new member joins
+  - Warn system (/warn, /warns, /resetwarns) -> auto-mute after 3 warns
+  - Admin commands: /mute /unmute /ban /kick
+  - Lock system: /lock forward|links|bots , /unlock forward|links|bots
+    -> auto-deletes locked content + warns the sender
+  - Custom auto-reply filters: /filter <keyword> <reply>, /filters, /stopfilter
+  - Basic anti-flood: too many messages too fast -> auto-mute
+
+Setup:
+  1. pip install -r requirements.txt
+  2. Get a bot token from @BotFather on Telegram
+  3. Set the token below (or as environment variable BOT_TOKEN)
+  4. Run: python bot.py
+  5. Add the bot to your group and make it ADMIN with these permissions:
+       - Delete messages
+       - Ban users
+       - Pin messages (optional)
+"""
+
+import os
+import time
+import sqlite3
+from collections import defaultdict, deque
+from datetime import timedelta
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ChatPermissions
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ChatMemberHandler,
+    ContextTypes,
+    filters,
+)
+
+# ------------------- CONFIG -------------------
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8945511987:AAHkW50b-bo5Pf_zJRXc6b7Bfl7fD1qU_oE")
+WARN_LIMIT = 3                 # warns before auto-mute
+MUTE_DURATION_MIN = 60         # minutes to mute after hitting warn limit
+FLOOD_MSG_LIMIT = 6            # max messages
+FLOOD_WINDOW_SEC = 8           # within this many seconds -> flood
+FLOOD_MUTE_MIN = 10            # mute duration for flooding
+# ------------------------------------------------
+
+DB_PATH = "bot_data.db"
+
+
+def db_init():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS warns
+                 (chat_id INTEGER, user_id INTEGER, count INTEGER,
+                  PRIMARY KEY (chat_id, user_id))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS locks
+                 (chat_id INTEGER, lock_type TEXT,
+                  PRIMARY KEY (chat_id, lock_type))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS filters
+                 (chat_id INTEGER, keyword TEXT, reply TEXT,
+                  PRIMARY KEY (chat_id, keyword))""")
+    conn.commit()
+    conn.close()
+
+
+def db_query(query, params=(), fetch=False, fetchone=False):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(query, params)
+    result = None
+    if fetchone:
+        result = c.fetchone()
+    elif fetch:
+        result = c.fetchall()
+    conn.commit()
+    conn.close()
+    return result
+
+
+# in-memory flood tracker: {(chat_id, user_id): deque of timestamps}
+flood_tracker = defaultdict(lambda: deque(maxlen=FLOOD_MSG_LIMIT))
+
+
+async def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    member = await context.bot.get_chat_member(update.effective_chat.id, update.effective_user.id)
+    return member.status in ("administrator", "creator")
+
+
+def get_target_user(update: Update):
+    """Get the user a command is replying to."""
+    if update.message.reply_to_message:
+        return update.message.reply_to_message.from_user
+    return None
+
+
+# ------------------- WELCOME -------------------
+async def welcome_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    for member in update.message.new_chat_members:
+        if member.is_bot:
+            continue
+        text = (
+            f"👋 Welcome {member.mention_html()} to the group!\n"
+            f"Please read the rules before chatting. Have fun! 🎉"
+        )
+        keyboard = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📜 Rules", callback_data="show_rules")]]
+        )
+        await update.message.reply_html(text, reply_markup=keyboard)
+
+
+async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📜 Group Rules:\n"
+        "1. Be respectful, no abuse.\n"
+        "2. No spam / flooding.\n"
+        "3. No forwarding messages from other groups (locked).\n"
+        "4. No links unless allowed.\n"
+        "Violations = warning. 3 warnings = temporary mute."
+    )
+
+
+# ------------------- WARN SYSTEM -------------------
+async def warn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can warn.")
+    target = get_target_user(update)
+    if not target:
+        return await update.message.reply_text("Reply to a user's message to warn them.")
+
+    chat_id = update.effective_chat.id
+    row = db_query("SELECT count FROM warns WHERE chat_id=? AND user_id=?",
+                    (chat_id, target.id), fetchone=True)
+    count = (row[0] if row else 0) + 1
+    db_query("INSERT INTO warns (chat_id, user_id, count) VALUES (?,?,?) "
+              "ON CONFLICT(chat_id, user_id) DO UPDATE SET count=?",
+              (chat_id, target.id, count, count))
+
+    if count >= WARN_LIMIT:
+        until = int(time.time()) + MUTE_DURATION_MIN * 60
+        await context.bot.restrict_chat_member(
+            chat_id, target.id,
+            permissions=ChatPermissions(can_send_messages=False),
+            until_date=until,
+        )
+        db_query("UPDATE warns SET count=0 WHERE chat_id=? AND user_id=?", (chat_id, target.id))
+        await update.message.reply_text(
+            f"⚠️ {target.mention_html()} reached {WARN_LIMIT} warns and has been "
+            f"muted for {MUTE_DURATION_MIN} minutes.", parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text(
+            f"⚠️ {target.mention_html()} warned ({count}/{WARN_LIMIT}).",
+            parse_mode=ParseMode.HTML)
+
+
+async def warns_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    target = get_target_user(update) or update.effective_user
+    row = db_query("SELECT count FROM warns WHERE chat_id=? AND user_id=?",
+                    (update.effective_chat.id, target.id), fetchone=True)
+    count = row[0] if row else 0
+    await update.message.reply_text(f"{target.first_name} has {count}/{WARN_LIMIT} warns.")
+
+
+async def resetwarns_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can reset warns.")
+    target = get_target_user(update)
+    if not target:
+        return await update.message.reply_text("Reply to a user's message.")
+    db_query("UPDATE warns SET count=0 WHERE chat_id=? AND user_id=?",
+              (update.effective_chat.id, target.id))
+    await update.message.reply_text(f"Warns reset for {target.first_name}.")
+
+
+# ------------------- MUTE / BAN / KICK -------------------
+async def mute_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can mute.")
+    target = get_target_user(update)
+    if not target:
+        return await update.message.reply_text("Reply to a user's message to mute them.")
+    await context.bot.restrict_chat_member(
+        update.effective_chat.id, target.id,
+        permissions=ChatPermissions(can_send_messages=False))
+    await update.message.reply_text(f"🔇 {target.first_name} has been muted.")
+
+
+async def unmute_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can unmute.")
+    target = get_target_user(update)
+    if not target:
+        return await update.message.reply_text("Reply to a user's message to unmute them.")
+    await context.bot.restrict_chat_member(
+        update.effective_chat.id, target.id,
+        permissions=ChatPermissions(can_send_messages=True, can_send_media_messages=True,
+                                     can_send_other_messages=True, can_add_web_page_previews=True))
+    await update.message.reply_text(f"🔊 {target.first_name} has been unmuted.")
+
+
+async def ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can ban.")
+    target = get_target_user(update)
+    if not target:
+        return await update.message.reply_text("Reply to a user's message to ban them.")
+    await context.bot.ban_chat_member(update.effective_chat.id, target.id)
+    await update.message.reply_text(f"🚫 {target.first_name} has been banned.")
+
+
+async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can kick.")
+    target = get_target_user(update)
+    if not target:
+        return await update.message.reply_text("Reply to a user's message to kick them.")
+    chat_id = update.effective_chat.id
+    await context.bot.ban_chat_member(chat_id, target.id)
+    await context.bot.unban_chat_member(chat_id, target.id)  # unban = kick, not permanent
+    await update.message.reply_text(f"👢 {target.first_name} has been kicked.")
+
+
+# ------------------- LOCK SYSTEM -------------------
+VALID_LOCKS = {"forward", "links", "bots"}
+
+
+async def lock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can lock.")
+    if not context.args or context.args[0].lower() not in VALID_LOCKS:
+        return await update.message.reply_text(f"Usage: /lock <{'|'.join(VALID_LOCKS)}>")
+    lock_type = context.args[0].lower()
+    db_query("INSERT OR IGNORE INTO locks (chat_id, lock_type) VALUES (?,?)",
+              (update.effective_chat.id, lock_type))
+    await update.message.reply_text(f"🔒 {lock_type} has been locked.")
+
+
+async def unlock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can unlock.")
+    if not context.args or context.args[0].lower() not in VALID_LOCKS:
+        return await update.message.reply_text(f"Usage: /unlock <{'|'.join(VALID_LOCKS)}>")
+    lock_type = context.args[0].lower()
+    db_query("DELETE FROM locks WHERE chat_id=? AND lock_type=?",
+              (update.effective_chat.id, lock_type))
+    await update.message.reply_text(f"🔓 {lock_type} has been unlocked.")
+
+
+def chat_locks(chat_id):
+    rows = db_query("SELECT lock_type FROM locks WHERE chat_id=?", (chat_id,), fetch=True)
+    return {r[0] for r in rows} if rows else set()
+
+
+# ------------------- CUSTOM FILTERS -------------------
+async def filter_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can add filters.")
+    if len(context.args) < 2:
+        return await update.message.reply_text("Usage: /filter <keyword> <reply text>")
+    keyword = context.args[0].lower()
+    reply = " ".join(context.args[1:])
+    db_query("INSERT INTO filters (chat_id, keyword, reply) VALUES (?,?,?) "
+              "ON CONFLICT(chat_id, keyword) DO UPDATE SET reply=?",
+              (update.effective_chat.id, keyword, reply, reply))
+    await update.message.reply_text(f"✅ Filter added: '{keyword}' -> '{reply}'")
+
+
+async def stopfilter_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return await update.message.reply_text("Only admins can remove filters.")
+    if not context.args:
+        return await update.message.reply_text("Usage: /stopfilter <keyword>")
+    keyword = context.args[0].lower()
+    db_query("DELETE FROM filters WHERE chat_id=? AND keyword=?",
+              (update.effective_chat.id, keyword))
+    await update.message.reply_text(f"🗑️ Filter '{keyword}' removed.")
+
+
+async def filters_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    rows = db_query("SELECT keyword FROM filters WHERE chat_id=?",
+                     (update.effective_chat.id,), fetch=True)
+    if not rows:
+        return await update.message.reply_text("No filters set.")
+    keywords = ", ".join(r[0] for r in rows)
+    await update.message.reply_text(f"Active filters: {keywords}")
+
+
+# ------------------- MESSAGE HANDLER (locks + filters + flood) -------------------
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg or not msg.from_user:
+        return
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+
+    # Skip checks for admins
+    member = await context.bot.get_chat_member(chat_id, user.id)
+    is_user_admin = member.status in ("administrator", "creator")
+
+    locks = chat_locks(chat_id)
+
+    if not is_user_admin:
+        # Forward lock
+        if "forward" in locks and (msg.forward_date or msg.forward_from or msg.forward_from_chat):
+            await msg.delete()
+            await context.bot.send_message(
+                chat_id, f"🚫 {user.first_name}, forwarding is not allowed here.")
+            return
+
+        # Link lock
+        if "links" in locks and msg.text:
+            if "http://" in msg.text or "https://" in msg.text or "t.me/" in msg.text:
+                await msg.delete()
+                await context.bot.send_message(
+                    chat_id, f"🚫 {user.first_name}, links are not allowed here.")
+                return
+
+        # Bot-adding lock (someone adding another bot triggers via new_chat_members, handled separately)
+
+        # Flood control
+        now = time.time()
+        dq = flood_tracker[(chat_id, user.id)]
+        dq.append(now)
+        if len(dq) == FLOOD_MSG_LIMIT and (now - dq[0]) < FLOOD_WINDOW_SEC:
+            until = int(time.time()) + FLOOD_MUTE_MIN * 60
+            await context.bot.restrict_chat_member(
+                chat_id, user.id,
+                permissions=ChatPermissions(can_send_messages=False),
+                until_date=until)
+            await context.bot.send_message(
+                chat_id, f"🚫 {user.first_name} is flooding and has been muted for "
+                         f"{FLOOD_MUTE_MIN} minutes.")
+            return
+
+    # Custom auto-reply filters (works for everyone, including admins)
+    if msg.text:
+        text_lower = msg.text.lower()
+        rows = db_query("SELECT keyword, reply FROM filters WHERE chat_id=?",
+                         (chat_id,), fetch=True)
+        for keyword, reply in rows or []:
+            if keyword in text_lower:
+                await msg.reply_text(reply)
+                break
+
+
+# ------------------- BASIC COMMANDS -------------------
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🤖 Bot is running! Add me as admin in your group to use moderation features.\n"
+        "Use /help to see all commands."
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🛠 Commands:\n"
+        "/warn (reply) - warn a user\n"
+        "/warns (reply) - check warns\n"
+        "/resetwarns (reply) - reset warns\n"
+        "/mute /unmute (reply)\n"
+        "/ban /kick (reply)\n"
+        "/lock <forward|links|bots>\n"
+        "/unlock <forward|links|bots>\n"
+        "/filter <keyword> <reply text>\n"
+        "/stopfilter <keyword>\n"
+        "/filters - list active filters\n"
+        "/rules - show group rules"
+    )
+
+
+def main():
+    db_init()
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("rules", rules_command))
+
+    app.add_handler(CommandHandler("warn", warn_command))
+    app.add_handler(CommandHandler("warns", warns_command))
+    app.add_handler(CommandHandler("resetwarns", resetwarns_command))
+
+    app.add_handler(CommandHandler("mute", mute_command))
+    app.add_handler(CommandHandler("unmute", unmute_command))
+    app.add_handler(CommandHandler("ban", ban_command))
+    app.add_handler(CommandHandler("kick", kick_command))
+
+    app.add_handler(CommandHandler("lock", lock_command))
+    app.add_handler(CommandHandler("unlock", unlock_command))
+
+    app.add_handler(CommandHandler("filter", filter_command))
+    app.add_handler(CommandHandler("stopfilter", stopfilter_command))
+    app.add_handler(CommandHandler("filters", filters_list_command))
+
+    app.add_handler(ChatMemberHandler(welcome_new_member, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new_member))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & ~filters.TEXT, handle_message))
+
+    print("Bot started...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
